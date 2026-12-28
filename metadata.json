@@ -1,0 +1,6 @@
+{
+  "name": "Estudio Vocal Acústico",
+  "description": "Laboratorio vocal interactivo autocontenido con afinador YIN, espectrograma en tiempo real, test de rango, autoevaluación, piano sintetizado con escalas guiadas y reporte para profesores de canto.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
