@@ -722,6 +722,14 @@
       overflow: hidden;
     }
 
+    .canvas-frame-zoom {
+      height: 170px;
+    }
+
+    .zoom-card-wrap {
+      margin-top: 16px;
+    }
+
     .canvas-frame canvas {
       display: block;
       width: 100%;
@@ -1560,6 +1568,7 @@
               <span class="metric-label">Estabilidad (últimos 2 s)</span>
               <span class="metric-value mono" id="metricStability">--</span>
               <span class="metric-sub" id="metricStabilitySub">Desviación estándar en cents</span>
+              <span class="metric-sub mono" id="metricVibrato" style="color:var(--accent-cyan);">Vibrato: --</span>
             </div>
             <div class="metric-cell">
               <span class="metric-label">Claridad tonal (YIN)</span>
@@ -1620,6 +1629,16 @@
             <div class="canvas-frame">
               <canvas id="fftCanvas" aria-label="Espectro FFT instantáneo con armónicos y formante del cantante"></canvas>
             </div>
+          </div>
+        </div>
+
+        <div class="canvas-card zoom-card-wrap">
+          <div class="canvas-meta-row">
+            <span class="canvas-title">Vista C · Zoom de afinación y vibrato (±150 cents · últimos 2.5 s)</span>
+            <span class="canvas-caption mono" id="zoomCenterCaption">Sin suavizado mediano · Centro: --</span>
+          </div>
+          <div class="canvas-frame canvas-frame-zoom">
+            <canvas id="pitchZoomCanvas" aria-label="Gráfico zoom de afinación y vibrato en los últimos 2.5 segundos en ventana de más menos 150 cents"></canvas>
           </div>
         </div>
       </div>
@@ -2408,9 +2427,10 @@
       maxFreq: 3250,   // Cubre por encima de G7 (3135.96 Hz)
       yinBuffer: new Float32Array(2048),
       medianWindow: [],
-      stabilitySamples: [], // { t, cents, midi }
+      rawPitchHistory: [], // Ultimos 2.5 s sin suavizado mediano: { t, freq, midiFloat }
+      frameLog: [],        // Ultimos 2.0 s de estado voiced/unvoiced para tolerar <=20% perdidos
       lastStableTime: 0,
-      lastStableMidi: null,
+      lastAnchorMidi: null,
       emaClarity: 0,
       emaH1H2: null,
       emaBand24Pct: null,
@@ -2420,9 +2440,10 @@
 
       reset() {
         this.medianWindow = [];
-        this.stabilitySamples = [];
+        this.rawPitchHistory = [];
+        this.frameLog = [];
         this.lastStableTime = 0;
-        this.lastStableMidi = null;
+        this.lastAnchorMidi = null;
         this.emaClarity = 0;
         this.emaH1H2 = null;
         this.emaBand24Pct = null;
@@ -2589,6 +2610,243 @@
         return Math.max(-100, peak);
       },
 
+      // Piso de ruido espectral local (mediana de bins adyacentes fuera del pico)
+      getLocalFloorDb(fftDb, sampleRate, fftSize, targetHz) {
+        const binHz = sampleRate / fftSize;
+        const center = Math.round(targetHz / binHz);
+        const innerSpan = Math.max(3, Math.ceil(Math.max(28, targetHz * 0.07) / binHz));
+        const outerSpan = Math.max(innerSpan + 8, Math.ceil(Math.max(130, targetHz * 0.28) / binHz));
+        const vals = [];
+        const lo = Math.max(1, center - outerSpan);
+        const hi = Math.min(fftDb.length - 1, center + outerSpan);
+        for (let i = lo; i <= hi; i++) {
+          if (Math.abs(i - center) < innerSpan) continue;
+          const v = fftDb[i];
+          if (Number.isFinite(v)) vals.push(Math.max(-100, v));
+        }
+        if (vals.length === 0) return -92;
+        return MusicTheory.median(vals);
+      },
+
+      // Verifica si existe pico prominente >= minPromDb sobre el piso de ruido local
+      checkSpectralPeak(fftDb, sampleRate, fftSize, targetHz, minPromDb = 8, tolRatio = 0.055) {
+        if (!targetHz || targetHz < this.minFreq || targetHz >= sampleRate * 0.48) {
+          return { present: false, peakDb: -100, floorDb: -100, promDb: 0 };
+        }
+        const peakDb = this.getPeakDbNear(fftDb, sampleRate, fftSize, targetHz, tolRatio);
+        const floorDb = this.getLocalFloorDb(fftDb, sampleRate, fftSize, targetHz);
+        const promDb = peakDb - floorDb;
+        return {
+          present: promDb >= minPromDb && peakDb > -82,
+          peakDb,
+          floorDb,
+          promDb
+        };
+      },
+
+      // Detecta si existe una fundamental fuerte con armonicos debajo de 500 Hz (protege contra saltos a >1100 Hz)
+      hasStrongLowFundamental(fftDb, sampleRate, fftSize) {
+        const binHz = sampleRate / fftSize;
+        const startBin = Math.max(2, Math.floor(65 / binHz));
+        const endBin = Math.min(fftDb.length - 3, Math.floor(500 / binHz));
+        let bestIdx = -1;
+        let bestDb = -120;
+
+        for (let i = startBin; i <= endBin; i++) {
+          if (fftDb[i] > bestDb && fftDb[i] >= fftDb[i - 1] && fftDb[i] >= fftDb[i + 1]) {
+            bestDb = fftDb[i];
+            bestIdx = i;
+          }
+        }
+        if (bestIdx <= 1 || bestDb < -68) return { found: false, freq: null, peakDb: -120 };
+
+        // Refinamiento parabolico del pico grave
+        const a = fftDb[bestIdx - 1], b = fftDb[bestIdx], c = fftDb[bestIdx + 1];
+        const denom = a - 2 * b + c;
+        const delta = Math.abs(denom) > 1e-6 ? Math.max(-0.5, Math.min(0.5, 0.5 * (a - c) / denom)) : 0;
+        let candFreq = (bestIdx + delta) * binHz;
+
+        // Si el pico mas fuerte debajo de 500 Hz fuera en realidad H2, comprobar H1 = candFreq / 2
+        if (candFreq >= 160) {
+          const pHalf = this.checkSpectralPeak(fftDb, sampleRate, fftSize, candFreq * 0.5, 8, 0.06);
+          const pOdd3 = this.checkSpectralPeak(fftDb, sampleRate, fftSize, candFreq * 1.5, 8, 0.055);
+          if (pHalf.present && pOdd3.present) {
+            candFreq *= 0.5;
+          }
+        }
+
+        const pFund = this.checkSpectralPeak(fftDb, sampleRate, fftSize, candFreq, 8, 0.06);
+        if (!pFund.present) return { found: false, freq: null, peakDb: -120 };
+
+        let harmCount = 0;
+        for (let n = 2; n <= 4; n++) {
+          if (this.checkSpectralPeak(fftDb, sampleRate, fftSize, candFreq * n, 8, 0.055).present) {
+            harmCount++;
+          }
+        }
+        return { found: harmCount >= 2, freq: candFreq, peakDb: pFund.peakDb };
+      },
+
+      // Correccion de error de octava (H2 confundida con f0) entre 250 y 900 Hz
+      correctOctaveH2Error(freq, fftDb, sampleRate, fftSize) {
+        if (!freq || freq < 250 || freq > 900) {
+          return { freq, corrected: false };
+        }
+        const halfF = freq * 0.5;
+        if (halfF < this.minFreq) return { freq, corrected: false };
+
+        const pHalf = this.checkSpectralPeak(fftDb, sampleRate, fftSize, halfF, 8, 0.06);
+        const pOdd3 = this.checkSpectralPeak(fftDb, sampleRate, fftSize, freq * 1.5, 8, 0.055); // 3 * H1
+        const pOdd5 = this.checkSpectralPeak(fftDb, sampleRate, fftSize, freq * 2.5, 8, 0.055); // 5 * H1
+
+        if (pHalf.present && pOdd3.present && pOdd5.present) {
+          return { freq: halfF, corrected: true };
+        }
+        return { freq, corrected: false };
+      },
+
+      // Estabilidad (2 s, tolerando hasta 20% frames perdidos sin resetear por micro-cortes ni saltos puntuales) + Vibrato (4-8 Hz)
+      computeStabilityAndVibrato(nowMs) {
+        const winStart = nowMs - 2000;
+        const recentRaw = this.rawPitchHistory.filter((s) => s.t >= winStart);
+        if (recentRaw.length < 8) {
+          return { stabilityCents: null, vibrato: null, centerMidi: null };
+        }
+
+        // Mediana robusta para descartar saltos de octava puntuales sin borrar el buffer
+        const anchorMidi = MusicTheory.median(recentRaw.map((s) => s.midiFloat));
+        const inliers = recentRaw.filter((s) => Math.abs(s.midiFloat - anchorMidi) <= 2.5);
+        if (inliers.length < 8) {
+          return { stabilityCents: null, vibrato: null, centerMidi: anchorMidi };
+        }
+
+        const firstT = inliers[0].t;
+        const lastT = inliers[inliers.length - 1].t;
+        const activeSpanMs = lastT - firstT;
+        if (activeSpanMs < 320) {
+          return { stabilityCents: null, vibrato: null, centerMidi: anchorMidi };
+        }
+
+        // Verificar tasa de frames perdidos en el tramo activo (tolerar hasta 20% perdidos)
+        const activeFrames = this.frameLog.filter((f) => f.t >= firstT && f.t <= nowMs);
+        const totalFrames = activeFrames.length;
+        const voicedFrames = activeFrames.filter((f) => f.voiced).length;
+        const lostRatio = totalFrames > 0 ? (totalFrames - voicedFrames) / totalFrames : 0;
+        if (lostRatio > 0.20) {
+          return { stabilityCents: null, vibrato: null, centerMidi: anchorMidi };
+        }
+
+        // Desviacion continua en cents respecto a la nota media (evita saltos en +-50 c)
+        const meanMidi = MusicTheory.mean(inliers.map((s) => s.midiFloat));
+        const relCents = inliers.map((s) => (s.midiFloat - meanMidi) * 100);
+        const stabilityCents = MusicTheory.stdDev(relCents);
+
+        // Rango pico-a-pico robusto (percentil 95 - percentil 5)
+        const sortedC = relCents.slice().sort((a, b) => a - b);
+        const p5 = sortedC[Math.floor(sortedC.length * 0.05)];
+        const p95 = sortedC[Math.min(sortedC.length - 1, Math.floor(sortedC.length * 0.95))];
+        const extentCents = Math.max(0, p95 - p5);
+
+        // Estimacion de velocidad de vibrato (4 a 8 Hz) mediante remuestreo uniforme a 50 Hz + DFT + autocorrelacion
+        let vibrato = { detected: false, rateHz: null, extentCents };
+
+        if (activeSpanMs >= 650 && extentCents >= 14) {
+          const fs = 50; // 50 Hz (paso de 20 ms)
+          const dt = 1000 / fs;
+          const nPts = Math.floor(activeSpanMs / dt) + 1;
+
+          if (nPts >= 32) {
+            const sig = new Float32Array(nPts);
+            let idx = 0;
+            let meanSig = 0;
+            for (let k = 0; k < nPts; k++) {
+              const tTarget = firstT + k * dt;
+              while (idx + 1 < inliers.length && inliers[idx + 1].t < tTarget) {
+                idx++;
+              }
+              const s0 = inliers[idx];
+              const s1 = inliers[Math.min(inliers.length - 1, idx + 1)];
+              let val = (s0.midiFloat - meanMidi) * 100;
+              if (s1.t > s0.t && tTarget >= s0.t && tTarget <= s1.t) {
+                const frac = (tTarget - s0.t) / (s1.t - s0.t);
+                val = ((s0.midiFloat + (s1.midiFloat - s0.midiFloat) * frac) - meanMidi) * 100;
+              }
+              sig[k] = val;
+              meanSig += val;
+            }
+            meanSig /= nPts;
+            for (let k = 0; k < nPts; k++) sig[k] -= meanSig;
+
+            // Potencia total AC con ventana Hann en banda [1.5 Hz .. 12 Hz] y pico en [4.0 Hz .. 8.0 Hz]
+            const evalDftPow = (fHz) => {
+              let re = 0, im = 0;
+              const wFactor = (2 * Math.PI * fHz) / fs;
+              for (let k = 0; k < nPts; k++) {
+                const hann = 0.5 * (1 - Math.cos((2 * Math.PI * k) / (nPts - 1)));
+                const x = sig[k] * hann;
+                const ang = wFactor * k;
+                re += x * Math.cos(ang);
+                im -= x * Math.sin(ang);
+              }
+              return re * re + im * im;
+            };
+
+            let totalBandPow = 1e-9;
+            let bestFreq = 0;
+            let bestPow = 0;
+            const freqs48 = [];
+            const pows48 = [];
+
+            for (let f = 1.5; f <= 12.01; f += 0.25) {
+              const p = evalDftPow(f);
+              totalBandPow += p;
+            }
+            for (let f = 4.0; f <= 8.01; f += 0.1) {
+              const p = evalDftPow(f);
+              freqs48.push(f);
+              pows48.push(p);
+              if (p > bestPow) {
+                bestPow = p;
+                bestFreq = f;
+              }
+            }
+
+            // Refinamiento parabolico alrededor del pico DFT
+            const bestIdx = pows48.indexOf(bestPow);
+            let refinedFreq = bestFreq;
+            if (bestIdx > 0 && bestIdx < pows48.length - 1) {
+              const p0 = pows48[bestIdx - 1], p1 = pows48[bestIdx], p2 = pows48[bestIdx + 1];
+              const d = p0 - 2 * p1 + p2;
+              if (Math.abs(d) > 1e-9) {
+                const shift = Math.max(-0.5, Math.min(0.5, 0.5 * (p0 - p2) / d));
+                refinedFreq = freqs48[bestIdx] + shift * 0.1;
+              }
+            }
+
+            // Verificar regularidad sinusoidal via autocorrelacion normalizada en el periodo 1/f
+            const lag = Math.round(fs / Math.max(4.0, Math.min(8.0, refinedFreq)));
+            let num = 0, denA = 0, denB = 0;
+            for (let k = 0; k < nPts - lag; k++) {
+              num += sig[k] * sig[k + lag];
+              denA += sig[k] * sig[k];
+              denB += sig[k + lag] * sig[k + lag];
+            }
+            const acScore = (denA > 1e-6 && denB > 1e-6) ? num / Math.sqrt(denA * denB) : 0;
+            const spectralFocus = bestPow / totalBandPow;
+
+            if (refinedFreq >= 4.0 && refinedFreq <= 8.0 && (acScore >= 0.34 || spectralFocus >= 0.22)) {
+              vibrato = {
+                detected: true,
+                rateHz: refinedFreq,
+                extentCents
+              };
+            }
+          }
+        }
+
+        return { stabilityCents, vibrato, centerMidi: meanMidi };
+      },
+
       computeHarmonicMetrics(f0, fftDb, sampleRate, fftSize) {
         const binHz = sampleRate / fftSize;
         const h1Db = this.getPeakDbNear(fftDb, sampleRate, fftSize, f0, 0.05);
@@ -2641,6 +2899,14 @@
       analyze(frame, nowMs) {
         const { timeData, fftDb, sampleRate, fftSize } = frame;
 
+        // Podar historiales por tiempo (sin resetear por micro-cortes)
+        while (this.rawPitchHistory.length > 0 && this.rawPitchHistory[0].t < nowMs - 2500) {
+          this.rawPitchHistory.shift();
+        }
+        while (this.frameLog.length > 0 && this.frameLog[0].t < nowMs - 2000) {
+          this.frameLog.shift();
+        }
+
         // 1. RMS y compuerta de silencio
         let sumSq = 0;
         for (let i = 0; i < timeData.length; i++) {
@@ -2652,22 +2918,27 @@
         const gateRms = Math.pow(10, this.gateDb / 20);
 
         if (rms < gateRms) {
-          // Limpiar suavizado si pasa silencio real > 220 ms
-          if (nowMs - this.lastStableTime > 220) {
+          this.frameLog.push({ t: nowMs, voiced: false });
+          // Limpiar solo la ventana mediana corta tras silencio real > 320 ms (NO borrar estabilidad 2 s ante micro-cortes)
+          if (nowMs - this.lastStableTime > 320) {
             this.medianWindow = [];
-            this.stabilitySamples = [];
           }
+          const stab = this.computeStabilityAndVibrato(nowMs);
           return {
             voiced: false,
             rms,
             rmsDb,
             freq: null,
+            rawFreq: null,
             pitch: null,
             highMode: false,
             octaveJumpWarning: false,
+            octaveCorrected: false,
             method: 'En espera',
             clarityPct: null,
-            stabilityCents: null,
+            stabilityCents: stab.stabilityCents,
+            vibrato: stab.vibrato,
+            zoomCenterMidi: stab.centerMidi,
             h1MinusH2: null,
             band24Pct: null,
             sfRelDb: null,
@@ -2676,18 +2947,26 @@
           };
         }
 
-        // 2. YIN + complemento FFT para agudos extremos (> ~1100 Hz)
+        // 2. YIN + verificacion de fundamental grave (<500 Hz) + complemento FFT >1100 Hz
         const yin = this.detectYIN(timeData, sampleRate);
         const highFFT = this.detectHighFFT(fftDb, sampleRate, fftSize);
+        const lowFund = this.hasStrongLowFundamental(fftDb, sampleRate, fftSize);
 
         let rawFreq = yin.freq;
         let confidence = yin.confidence;
         let highMode = false;
         let octaveJumpWarning = false;
+        let octaveCorrected = false;
         let method = 'YIN';
 
+        const prevMed = this.medianWindow.length >= 2 ? MusicTheory.median(this.medianWindow) : null;
         const yinWeak = (!rawFreq || confidence < 0.76);
+
+        // Solo habilitar modo agudos extremos FFT si NO hay fundamental fuerte con armonicos < 500 Hz
+        const allowHighMode = !lowFund.found;
+
         if (
+          allowHighMode &&
           highFFT &&
           highFFT.freq >= 1100 &&
           highFFT.prominence >= 13 &&
@@ -2700,25 +2979,56 @@
           confidence = Math.max(confidence, Math.min(0.96, 0.55 + (highFFT.prominence - 12) * 0.025));
           octaveJumpWarning = highFFT.possibleOctaveJump;
         } else if (rawFreq && rawFreq >= 1100) {
-          highMode = true;
-          method = 'YIN + verificación agudos';
-          if (highFFT && highFFT.possibleOctaveJump) {
+          if (lowFund.found) {
+            // Bloquear salto espurio > 1100 Hz cuando hay fundamental fuerte con armonicos < 500 Hz
+            rawFreq = lowFund.freq;
+            method = 'YIN (bloqueo salto >1100 Hz)';
             octaveJumpWarning = true;
+          } else {
+            highMode = true;
+            method = 'YIN + verificación agudos';
+            if (highFFT && highFFT.possibleOctaveJump) {
+              octaveJumpWarning = true;
+            }
+          }
+        }
+
+        // Bloquear saltos bruscos > 2 octavas hacia >1100 Hz si hay fundamental fuerte < 500 Hz
+        if (rawFreq && rawFreq > 1100 && prevMed && (rawFreq / prevMed) > 4.0 && (lowFund.found || prevMed < 500)) {
+          rawFreq = lowFund.found ? lowFund.freq : prevMed;
+          highMode = false;
+          octaveJumpWarning = true;
+          method = 'Protección salto >2 octavas';
+        }
+
+        // Regla anti-error de octava H2 (250 a 900 Hz): verificar f0/2 y armonicos impares 1.5*f0 y 2.5*f0 (+8 dB)
+        if (rawFreq && rawFreq >= 250 && rawFreq <= 900) {
+          const octCheck = this.correctOctaveH2Error(rawFreq, fftDb, sampleRate, fftSize);
+          if (octCheck.corrected) {
+            rawFreq = octCheck.freq;
+            octaveCorrected = true;
+            method = 'YIN (corrección octava H2→f0)';
           }
         }
 
         if (!rawFreq || rawFreq < this.minFreq || rawFreq > this.maxFreq) {
+          this.frameLog.push({ t: nowMs, voiced: false });
+          const stab = this.computeStabilityAndVibrato(nowMs);
           return {
             voiced: false,
             rms,
             rmsDb,
             freq: null,
+            rawFreq: null,
             pitch: null,
             highMode: false,
             octaveJumpWarning: false,
+            octaveCorrected: false,
             method: 'Señal no periódica',
             clarityPct: Math.round(confidence * 100),
-            stabilityCents: null,
+            stabilityCents: stab.stabilityCents,
+            vibrato: stab.vibrato,
+            zoomCenterMidi: stab.centerMidi,
             h1MinusH2: null,
             band24Pct: null,
             sfRelDb: null,
@@ -2727,16 +3037,20 @@
           };
         }
 
+        // Registrar frame valido en el log y en el historial crudo de 2.5 s (sin suavizado mediano agresivo)
+        this.frameLog.push({ t: nowMs, voiced: true });
+        const rawMidiFloat = MusicTheory.freqToMidiFloat(rawFreq);
+        this.rawPitchHistory.push({ t: nowMs, freq: rawFreq, midiFloat: rawMidiFloat });
+
         // Detectar posible salto brusco de octava (~12 semitonos) respecto a la mediana reciente
-        if (this.medianWindow.length >= 3) {
-          const prevMed = MusicTheory.median(this.medianWindow);
+        if (prevMed) {
           const ratio = rawFreq / prevMed;
           if ((ratio > 1.85 && ratio < 2.15) || (ratio > 0.46 && ratio < 0.54)) {
             octaveJumpWarning = true;
           }
         }
 
-        // 3. Suavizado por mediana de los ultimos 5 frames
+        // 3. Suavizado por mediana de los ultimos 5 frames (solo para lectura estable del afinador grande)
         this.medianWindow.push(rawFreq);
         if (this.medianWindow.length > 5) {
           this.medianWindow.shift();
@@ -2744,23 +3058,14 @@
         const smoothedFreq = MusicTheory.median(this.medianWindow);
         const pitch = MusicTheory.freqToPitchInfo(smoothedFreq);
 
-        // 4. Metricas orientativas solo cuando hay senal vocal estable
-        const isStableFrame = confidence >= 0.55 && this.medianWindow.length >= 3;
+        // 4. Estabilidad (2 s con tolerancia 20% perdida) + Vibrato + Armonicos
+        const isStableFrame = confidence >= 0.48 && this.medianWindow.length >= 2;
         this.lastStableTime = nowMs;
 
-        if (this.lastStableMidi !== null && Math.abs(pitch.midiFloat - this.lastStableMidi) > 1.6) {
-          // Cambio intencional de nota: reiniciar ventana de estabilidad de 2 s
-          this.stabilitySamples = [];
-        }
-        this.lastStableMidi = pitch.midiFloat;
+        const stab = this.computeStabilityAndVibrato(nowMs);
+        this.lastAnchorMidi = stab.centerMidi !== null ? stab.centerMidi : pitch.midiFloat;
 
         if (isStableFrame) {
-          this.stabilitySamples.push({ t: nowMs, cents: pitch.cents, midi: pitch.midiFloat });
-          const cutoff = nowMs - 2000;
-          while (this.stabilitySamples.length > 0 && this.stabilitySamples[0].t < cutoff) {
-            this.stabilitySamples.shift();
-          }
-
           const alpha = 0.2;
           const clarityVal = confidence * 100;
           this.emaClarity = this.emaClarity === 0 ? clarityVal : this.emaClarity * (1 - alpha) + clarityVal * alpha;
@@ -2771,10 +3076,6 @@
           this.emaSfRelDb = this.emaSfRelDb === null ? harm.sfRelDb : this.emaSfRelDb * (1 - alpha) + harm.sfRelDb * alpha;
           this.emaSfPct = this.emaSfPct === null ? harm.sfPct : this.emaSfPct * (1 - alpha) + harm.sfPct * alpha;
         }
-
-        const stabilityCents = this.stabilitySamples.length >= 8
-          ? MusicTheory.stdDev(this.stabilitySamples.map((s) => s.cents))
-          : null;
 
         const clarityPct = isStableFrame ? Math.round(this.emaClarity) : Math.round(confidence * 100);
         const timbre = isStableFrame
@@ -2787,12 +3088,16 @@
           rms,
           rmsDb,
           freq: smoothedFreq,
+          rawFreq,
           pitch,
           highMode,
           octaveJumpWarning,
+          octaveCorrected,
           method,
           clarityPct,
-          stabilityCents,
+          stabilityCents: stab.stabilityCents,
+          vibrato: stab.vibrato,
+          zoomCenterMidi: stab.centerMidi !== null ? stab.centerMidi : rawMidiFloat,
           h1MinusH2: this.emaH1H2,
           band24Pct: this.emaBand24Pct,
           sfRelDb: this.emaSfRelDb,
@@ -2812,6 +3117,8 @@
       wfCtx: null,
       fftCanvas: null,
       fftCtx: null,
+      zoomCanvas: null,
+      zoomCtx: null,
       offCanvas: null,
       offCtx: null,
       offWidth: 720,
@@ -2824,16 +3131,19 @@
       lastSampleRate: 48000,
       lastFftSize: 4096,
       lastAnalysis: null,
+      lastFrameNowMs: 0,
       isFrozen: false,
       frozenSnapshot: null,
       columnStepPx: 2,
       colAccumulator: 0,
 
-      init(wfCanvas, fftCanvas) {
+      init(wfCanvas, fftCanvas, zoomCanvas) {
         this.wfCanvas = wfCanvas;
         this.wfCtx = wfCanvas.getContext('2d');
         this.fftCanvas = fftCanvas;
         this.fftCtx = fftCanvas.getContext('2d');
+        this.zoomCanvas = zoomCanvas || null;
+        this.zoomCtx = zoomCanvas ? zoomCanvas.getContext('2d') : null;
 
         this.offCanvas = document.createElement('canvas');
         this.offCanvas.width = this.offWidth;
@@ -2876,7 +3186,7 @@
 
       resize() {
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
-        [this.wfCanvas, this.fftCanvas].forEach((canvas) => {
+        [this.wfCanvas, this.fftCanvas, this.zoomCanvas].forEach((canvas) => {
           if (!canvas) return;
           const rect = canvas.getBoundingClientRect();
           if (rect.width === 0 || rect.height === 0) return;
@@ -2888,7 +3198,15 @@
           }
         });
         if (this.isFrozen && this.frozenSnapshot) {
-          this.renderAll(this.frozenSnapshot.fftDb, this.frozenSnapshot.sampleRate, this.frozenSnapshot.fftSize, this.frozenSnapshot.analysis, false);
+          this.renderAll(
+            this.frozenSnapshot.fftDb,
+            this.frozenSnapshot.sampleRate,
+            this.frozenSnapshot.fftSize,
+            this.frozenSnapshot.analysis,
+            false,
+            this.frozenSnapshot.nowMs,
+            this.frozenSnapshot.rawHistory
+          );
         } else if (!AudioEngine.isMicActive) {
           this.drawIdle();
         }
@@ -2911,23 +3229,26 @@
       drawIdle() {
         this.renderWaterfall(null);
         this.renderFFT(null, 48000, 4096, null);
+        this.renderPitchZoom(null, performance.now(), []);
       },
 
-      pushFrame(fftDb, sampleRate, fftSize, analysis) {
+      pushFrame(fftDb, sampleRate, fftSize, analysis, nowMs) {
         if (this.isFrozen) return;
         this.lastFftDb = fftDb.slice();
         this.lastSampleRate = sampleRate;
         this.lastFftSize = fftSize;
         this.lastAnalysis = analysis;
-        this.renderAll(fftDb, sampleRate, fftSize, analysis, true);
+        this.lastFrameNowMs = nowMs;
+        this.renderAll(fftDb, sampleRate, fftSize, analysis, true, nowMs, PitchDetector.rawPitchHistory);
       },
 
-      renderAll(fftDb, sampleRate, fftSize, analysis, advanceWaterfall) {
+      renderAll(fftDb, sampleRate, fftSize, analysis, advanceWaterfall, nowMs, rawHistory) {
         if (advanceWaterfall && fftDb) {
           this.advanceWaterfallColumn(fftDb, sampleRate, fftSize, analysis);
         }
         this.renderWaterfall(analysis);
         this.renderFFT(fftDb, sampleRate, fftSize, analysis);
+        this.renderPitchZoom(analysis, nowMs || this.lastFrameNowMs || performance.now(), rawHistory || PitchDetector.rawPitchHistory);
       },
 
       advanceWaterfallColumn(fftDb, sampleRate, fftSize, analysis) {
@@ -3223,6 +3544,179 @@
         ctx.strokeRect(padLeft, padTop, plotW, plotH);
       },
 
+      // Dibuja el grafico zoom de afinacion y vibrato (+-150 cents, ultimos 2.5 s sin suavizado mediano)
+      drawPitchZoomToContext(ctx, x0, y0, w, h, dpr, rawHistory, refNowMs, analysis) {
+        const padLeft = Math.round(54 * dpr);
+        const padRight = Math.round(14 * dpr);
+        const padTop = Math.round(14 * dpr);
+        const padBottom = Math.round(24 * dpr);
+        const plotX = x0 + padLeft;
+        const plotY = y0 + padTop;
+        const plotW = w - padLeft - padRight;
+        const plotH = h - padTop - padBottom;
+        const winMs = 2500;
+        const maxCents = 150;
+
+        ctx.fillStyle = '#06080d';
+        ctx.fillRect(x0, y0, w, h);
+
+        // Filtrar muestras de los ultimos 2.5 s
+        const tMin = refNowMs - winMs;
+        const pts = (rawHistory || []).filter((s) => s.t >= tMin && s.t <= refNowMs);
+
+        // Calcular nota media de la ventana de 2.5 s (mediana robusta -> media de inliers)
+        let centerMidi = analysis && Number.isFinite(analysis.zoomCenterMidi) ? analysis.zoomCenterMidi : null;
+        if (pts.length >= 3) {
+          const med = MusicTheory.median(pts.map((p) => p.midiFloat));
+          const inliers = pts.filter((p) => Math.abs(p.midiFloat - med) <= 2.5);
+          if (inliers.length >= 2) {
+            centerMidi = MusicTheory.mean(inliers.map((p) => p.midiFloat));
+          } else {
+            centerMidi = med;
+          }
+        }
+
+        const centsToY = (c) => plotY + (0.5 - c / (2 * maxCents)) * plotH;
+
+        // Banda central verde (+-10 cents alrededor de la nota media)
+        const yTop10 = centsToY(10);
+        const yBot10 = centsToY(-10);
+        ctx.fillStyle = 'rgba(16, 185, 129, 0.14)';
+        ctx.fillRect(plotX, yTop10, plotW, yBot10 - yTop10);
+
+        // Grilla horizontal (+150, +100, +50, 0, -50, -100, -150 cents)
+        const cMarks = [150, 100, 50, 0, -50, -100, -150];
+        ctx.font = `${Math.round(10 * dpr)}px "IBM Plex Mono", ui-monospace, monospace`;
+        ctx.textAlign = 'right';
+        ctx.textBaseline = 'middle';
+        cMarks.forEach((c) => {
+          const y = centsToY(c);
+          ctx.strokeStyle = c === 0 ? 'rgba(241, 245, 249, 0.36)' : 'rgba(148, 163, 184, 0.15)';
+          ctx.lineWidth = c === 0 ? 1.2 * dpr : 1;
+          ctx.setLineDash(c === 0 || Math.abs(c) === 150 ? [] : [4 * dpr, 4 * dpr]);
+          ctx.beginPath();
+          ctx.moveTo(plotX, y);
+          ctx.lineTo(plotX + plotW, y);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          ctx.fillStyle = c === 0 ? '#e2e8f0' : '#76859b';
+          const lbl = c > 0 ? `+${c}c` : `${c}c`;
+          ctx.fillText(lbl, plotX - 6 * dpr, y);
+        });
+
+        // Grilla vertical de tiempo (-2.5 s a 0.0 s)
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        [-2.5, -2.0, -1.5, -1.0, -0.5, 0].forEach((sec, idx, arr) => {
+          const normX = (sec + 2.5) / 2.5;
+          const x = plotX + normX * plotW;
+          ctx.strokeStyle = 'rgba(148, 163, 184, 0.12)';
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(x, plotY);
+          ctx.lineTo(x, plotY + plotH);
+          ctx.stroke();
+          ctx.fillStyle = '#76859b';
+          const label = sec === 0 ? '0.0s' : `${sec.toFixed(1)}s`;
+          ctx.fillText(label, idx === arr.length - 1 ? x - 12 * dpr : x, plotY + plotH + 6 * dpr);
+        });
+
+        // Curva sinusoidal cruda (sin suavizado mediano) en ventana +-150 cents
+        if (centerMidi !== null && pts.length >= 2) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(plotX, plotY, plotW, plotH);
+          ctx.clip();
+
+          ctx.beginPath();
+          let started = false;
+          let prevT = -1;
+          for (let i = 0; i < pts.length; i++) {
+            const p = pts[i];
+            const relC = (p.midiFloat - centerMidi) * 100;
+            // Descartar visualmente saltos extremos fuera de +-165 cents sin romper el resto de la curva
+            if (Math.abs(relC) > 165) {
+              started = false;
+              continue;
+            }
+            const x = plotX + ((p.t - tMin) / winMs) * plotW;
+            const y = centsToY(Math.max(-maxCents, Math.min(maxCents, relC)));
+            if (!started || (prevT >= 0 && p.t - prevT > 130)) {
+              ctx.moveTo(x, y);
+              started = true;
+            } else {
+              ctx.lineTo(x, y);
+            }
+            prevT = p.t;
+          }
+          ctx.strokeStyle = '#22d3ee';
+          ctx.lineWidth = 2.0 * dpr;
+          ctx.stroke();
+
+          // Puntos sutiles en las muestras para distinguir micro-oscilacion de vibrato
+          ctx.fillStyle = 'rgba(245, 158, 11, 0.85)';
+          for (let i = 0; i < pts.length; i++) {
+            const p = pts[i];
+            const relC = (p.midiFloat - centerMidi) * 100;
+            if (Math.abs(relC) > 165) continue;
+            const x = plotX + ((p.t - tMin) / winMs) * plotW;
+            const y = centsToY(Math.max(-maxCents, Math.min(maxCents, relC)));
+            ctx.fillRect(x - 1.2 * dpr, y - 1.2 * dpr, 2.4 * dpr, 2.4 * dpr);
+          }
+          ctx.restore();
+
+          // Etiqueta de nota media en esquina superior izquierda
+          const centerNote = MusicTheory.midiToName(Math.round(centerMidi));
+          const centerHz = MusicTheory.midiToFreq(centerMidi);
+          const vib = analysis && analysis.vibrato;
+          const vibTxt = vib && vib.detected
+            ? ` · Vibrato ~${vib.rateHz.toFixed(1)} Hz (${Math.round(vib.extentCents)} c p-p)`
+            : (vib && Number.isFinite(vib.extentCents) ? ` · Rango ${Math.round(vib.extentCents)} c p-p` : '');
+
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'top';
+          ctx.fillStyle = '#e2e8f0';
+          ctx.font = `600 ${Math.round(10.5 * dpr)}px "IBM Plex Mono", ui-monospace, monospace`;
+          ctx.fillText(`Media: ${centerNote} (${centerHz.toFixed(1)} Hz)${vibTxt}`, plotX + 8 * dpr, plotY + 6 * dpr);
+        } else {
+          ctx.fillStyle = '#76859b';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.font = `${Math.round(12 * dpr)}px system-ui, sans-serif`;
+          ctx.fillText('Cantá una nota sostenida para ver la onda de afinación y vibrato (±150 cents)', plotX + plotW / 2, plotY + plotH / 2);
+        }
+
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.28)';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(plotX, plotY, plotW, plotH);
+
+        return centerMidi;
+      },
+
+      renderPitchZoom(analysis, nowMs, rawHistory) {
+        const canvas = this.zoomCanvas;
+        const ctx = this.zoomCtx;
+        if (!canvas || !ctx || canvas.width === 0 || canvas.height === 0) return;
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const centerMidi = this.drawPitchZoomToContext(ctx, 0, 0, canvas.width, canvas.height, dpr, rawHistory, nowMs, analysis);
+
+        const capEl = document.getElementById('zoomCenterCaption');
+        if (capEl) {
+          if (centerMidi !== null) {
+            const n = MusicTheory.midiToName(Math.round(centerMidi));
+            const hz = MusicTheory.midiToFreq(centerMidi).toFixed(1);
+            const vib = analysis && analysis.vibrato;
+            const vibStr = vib && vib.detected
+              ? ` · Vibrato ${vib.rateHz.toFixed(1)} Hz (${Math.round(vib.extentCents)} c p-p)`
+              : '';
+            capEl.textContent = `Sin suavizado mediano · Centro: ${n} (${hz} Hz)${vibStr}`;
+          } else {
+            capEl.textContent = 'Sin suavizado mediano · Centro: --';
+          }
+        }
+      },
+
       setFrozen(flag) {
         this.isFrozen = Boolean(flag);
         if (this.isFrozen) {
@@ -3231,16 +3725,19 @@
             sampleRate: this.lastSampleRate,
             fftSize: this.lastFftSize,
             analysis: this.lastAnalysis ? { ...this.lastAnalysis } : null,
+            nowMs: this.lastFrameNowMs || performance.now(),
+            rawHistory: PitchDetector.rawPitchHistory.map((p) => ({ ...p })),
             timestamp: new Date().toISOString()
           };
           this.renderWaterfall(this.frozenSnapshot.analysis);
+          this.renderPitchZoom(this.frozenSnapshot.analysis, this.frozenSnapshot.nowMs, this.frozenSnapshot.rawHistory);
         } else {
           this.frozenSnapshot = null;
           if (!AudioEngine.isMicActive) this.drawIdle();
         }
       },
 
-      // Exporta un PNG de alta resolucion (1600x1050) listo para enviar a un profesor de canto
+      // Exporta un PNG de alta resolucion (1600x1270) listo para enviar a un profesor de canto
       exportHighResPng(sessionRangeSummary) {
         if (!this.isFrozen) {
           this.setFrozen(true);
@@ -3250,12 +3747,14 @@
           sampleRate: this.lastSampleRate,
           fftSize: this.lastFftSize,
           analysis: this.lastAnalysis,
+          nowMs: this.lastFrameNowMs || performance.now(),
+          rawHistory: PitchDetector.rawPitchHistory.map((p) => ({ ...p })),
           timestamp: new Date().toISOString()
         };
 
         const exp = document.createElement('canvas');
         exp.width = 1600;
-        exp.height = 1050;
+        exp.height = 1270;
         const ctx = exp.getContext('2d');
 
         // Fondo oscuro de estudio
@@ -3446,9 +3945,13 @@
         ctx.fillText('Métricas acústicas del snapshot', mx + 22, my + 20);
 
         const a = snap.analysis || {};
+        const vibStr = a.vibrato && a.vibrato.detected
+          ? `${a.vibrato.rateHz.toFixed(1)} Hz · ${Math.round(a.vibrato.extentCents)} c p-p`
+          : (a.vibrato && Number.isFinite(a.vibrato.extentCents) ? `Sin regularidad (${Math.round(a.vibrato.extentCents)} c p-p)` : '--');
         const rows = [
           ['Nota instantánea', a.pitch ? `${a.pitch.note} (${a.freq.toFixed(1)} Hz · ${a.pitch.cents >= 0 ? '+' : ''}${a.pitch.cents.toFixed(1)} c)` : '--'],
           ['Estabilidad (2 s)', Number.isFinite(a.stabilityCents) ? `±${a.stabilityCents.toFixed(1)} cents` : '--'],
+          ['Vibrato aprox.', vibStr],
           ['Claridad tonal (YIN)', Number.isFinite(a.clarityPct) ? `${a.clarityPct}%` : '--'],
           ['Relación H1 − H2', Number.isFinite(a.h1MinusH2) ? `${a.h1MinusH2 >= 0 ? '+' : ''}${a.h1MinusH2.toFixed(1)} dB` : '--'],
           ['Banda 2–4 kHz', Number.isFinite(a.band24Pct) ? `${a.band24Pct.toFixed(1)}% energía` : '--'],
@@ -3457,22 +3960,43 @@
         ];
 
         rows.forEach(([k, v], idx) => {
-          const ry = my + 62 + idx * 36;
+          const ry = my + 56 + idx * 33;
           ctx.fillStyle = '#94a3b8';
-          ctx.font = '14px system-ui, sans-serif';
+          ctx.font = '13.5px system-ui, sans-serif';
           ctx.fillText(k, mx + 22, ry);
           ctx.fillStyle = '#f8fafc';
-          ctx.font = '600 14px "IBM Plex Mono", ui-monospace, monospace';
-          ctx.fillText(v, mx + 195, ry);
+          ctx.font = '600 13.5px "IBM Plex Mono", ui-monospace, monospace';
+          ctx.fillText(v, mx + 190, ry);
         });
 
+        // Bloque 3: Zoom de afinacion y vibrato (+-150 cents, ultimos 2.5 s sin suavizado mediano)
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'alphabetic';
+        ctx.fillStyle = '#e2e8f0';
+        ctx.font = '600 18px system-ui, sans-serif';
+        ctx.fillText('3. Zoom de Afinación y Vibrato (±150 cents alrededor de la nota media · últimos 2.5 s, sin suavizado mediano)', 48, 976);
+
+        this.drawPitchZoomToContext(
+          ctx,
+          48,
+          992,
+          1504,
+          212,
+          1.2,
+          snap.rawHistory || [],
+          snap.nowMs || performance.now(),
+          snap.analysis
+        );
+
         // Pie de pagina con aviso honesto
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'alphabetic';
         ctx.fillStyle = '#76859b';
         ctx.font = '13px system-ui, sans-serif';
         ctx.fillText(
           'Aviso orientativo: estas métricas dependen del micrófono, la distancia y la acústica de la sala. Son una referencia de estudio y no constituyen evaluación médica clínica.',
           48,
-          994
+          1238
         );
 
         // Descargar PNG
@@ -4444,7 +4968,8 @@
         this.buildPianoKeyboard();
         SpectrogramRenderer.init(
           document.getElementById('waterfallCanvas'),
-          document.getElementById('fftCanvas')
+          document.getElementById('fftCanvas'),
+          document.getElementById('pitchZoomCanvas')
         );
 
         this.bindEvents();
@@ -4501,7 +5026,7 @@
 
             if (this.activeTab === 'rango') {
               this.updateTunerUI(analysis);
-              SpectrogramRenderer.pushFrame(frame.fftDb, frame.sampleRate, frame.fftSize, analysis);
+              SpectrogramRenderer.pushFrame(frame.fftDb, frame.sampleRate, frame.fftSize, analysis, nowMs);
               this.processSlotCapture(analysis, nowMs);
               this.processRegisterMeasure(analysis, nowMs);
             } else if (this.activeTab === 'piano' && this.parallelMicMode) {
@@ -4696,6 +5221,19 @@
 
         methodEl.textContent = a.method;
 
+        // Actualizar estabilidad (2 s) y vibrato incluso ante micro-cortes (tolerando <=20% perdida)
+        if (Number.isFinite(a.stabilityCents)) {
+          document.getElementById('metricStability').textContent = `±${a.stabilityCents.toFixed(1)} c`;
+          document.getElementById('metricStabilitySub').textContent =
+            a.stabilityCents < 10 ? 'Muy estable' : a.stabilityCents < 22 ? 'Estabilidad moderada' : 'Amplia oscilación / vibrato';
+        }
+        if (a.vibrato && a.vibrato.detected) {
+          document.getElementById('metricVibrato').textContent = `Vibrato: ${a.vibrato.rateHz.toFixed(1)} Hz · ${Math.round(a.vibrato.extentCents)} c p-p`;
+        } else if (a.vibrato && Number.isFinite(a.vibrato.extentCents)) {
+          document.getElementById('metricVibrato').textContent =
+            a.vibrato.extentCents < 14 ? `Tono recto · ${Math.round(a.vibrato.extentCents)} c p-p` : `Rango 2 s: ${Math.round(a.vibrato.extentCents)} c p-p (sin 4–8 Hz)`;
+        }
+
         if (!a.voiced || !a.pitch) {
           noteEl.textContent = '--';
           noteEl.className = 'tuner-note-big mono';
@@ -4736,11 +5274,6 @@
         // Metricas orientativas solo cuando hay senal vocal estable
         if (a.stable) {
           document.getElementById('signalStateHint').textContent = 'Señal vocal estable';
-          if (Number.isFinite(a.stabilityCents)) {
-            document.getElementById('metricStability').textContent = `±${a.stabilityCents.toFixed(1)} c`;
-            document.getElementById('metricStabilitySub').textContent =
-              a.stabilityCents < 8 ? 'Muy estable' : a.stabilityCents < 18 ? 'Estabilidad moderada' : 'Fluctuante / vibrato amplio';
-          }
           document.getElementById('metricClarity').textContent = `${a.clarityPct}%`;
           document.getElementById('metricClaritySub').textContent =
             a.clarityPct >= 82 ? 'Armónico limpio' : a.clarityPct >= 68 ? 'Periodicidad media' : 'Con aire o ruido ambiente';
@@ -5245,6 +5778,7 @@
           const ro = new ResizeObserver(onResize);
           ro.observe(document.getElementById('waterfallCanvas').parentElement);
           ro.observe(document.getElementById('fftCanvas').parentElement);
+          ro.observe(document.getElementById('pitchZoomCanvas').parentElement);
         }
         window.addEventListener('resize', onResize);
       },
